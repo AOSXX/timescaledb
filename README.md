@@ -1,3 +1,9 @@
+<!--
+  Copyright (c) 2026 Jérôme Drescig. All rights reserved.
+  Unauthorized copying, distribution, or use of this material is strictly
+  prohibited without prior written consent. See LICENSE for details.
+-->
+
 # TimescaleDB — Data Engineering Bootcamp
 
 A hands-on introduction to TimescaleDB using IoT sensor data.
