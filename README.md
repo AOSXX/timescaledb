@@ -44,8 +44,8 @@ A **hypertable** is a regular PostgreSQL table that TimescaleDB automatically sp
 ```
               hypertable: sensor_readings
          ┌──────────────────────────────────────┐
-         │  chunk_1    │  chunk_2    │  chunk_3  │
-         │  Jan 1–7    │  Jan 8–14   │  Jan 15+  │
+         │  chunk_1    │  chunk_2    │  chunk_3 │
+         │  Jan 1–7    │  Jan 8–14   │  Jan 15+ │
          └──────────────────────────────────────┘
 ```
 
@@ -145,7 +145,7 @@ TimescaleDB will be available at `localhost:5432`.
 | User     | `tsuser`     |
 | Password | `tspassword` |
 
-> The SQL scripts in `sql/` are automatically run when the container first starts.  
+> The SQL scripts in `sql/` are automatically run when the container first starts.
 > If the database is already initialised, run them manually in order.
 
 ### 3. Run the SQL scripts manually (if needed)
