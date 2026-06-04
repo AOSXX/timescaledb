@@ -241,7 +241,7 @@ timescaledb/
 **"Why not just use a dedicated time-series DB like InfluxDB or Prometheus?"**
 > TimescaleDB's core advantage is that it is PostgreSQL. You can join time-series data with relational data (users, devices, products) in a single query, use standard SQL tooling, and keep a single operational database instead of two. InfluxDB and Prometheus are purpose-built for metrics but force you to maintain a separate system for everything else. If your use case is purely append-only metrics with no relational joins, those tools are valid. If you need both, TimescaleDB wins.
 
-**"What about Kafka or streaming ingestion — where does TimescaleDB fit?"**
+**"What about Kafka or streaming ingestion : where does TimescaleDB fit?"**
 > TimescaleDB is the **store**, not the pipeline. A typical production architecture is: `IoT devices → MQTT broker → Kafka → consumer (Flink / Kafka Streams / custom service) → TimescaleDB`. TimescaleDB handles the persistence, indexing, aggregation, and retention. The streaming layer handles fan-out, backpressure, and schema evolution upstream.
 
 **"How does compression work under the hood?"**
@@ -252,10 +252,10 @@ timescaledb/
 > ```
 
 **"How does TimescaleDB handle schema migrations on a hypertable?"**
-> The same as plain PostgreSQL — `ALTER TABLE` works on the hypertable and TimescaleDB propagates it to all existing chunks automatically. Adding a nullable column is instant (metadata-only). Adding a `NOT NULL` column requires a default or a backfill, just like regular Postgres. There is no special migration tooling required.
+> The same as plain PostgreSQL : `ALTER TABLE` works on the hypertable and TimescaleDB propagates it to all existing chunks automatically. Adding a nullable column is instant (metadata-only). Adding a `NOT NULL` column requires a default or a backfill, just like regular Postgres. There is no special migration tooling required.
 
 **"What is `compress_segmentby` and why does it matter?"**
-> `segmentby` tells TimescaleDB which column to use as a logical grouping key within a compressed chunk. Setting it to `sensor_id` means each sensor's data is stored contiguously — a query filtering on a single sensor only decompresses that sensor's segment, not the entire chunk. Choosing the wrong (or no) `segmentby` column is the most common reason compression queries are slower than expected.
+> `segmentby` tells TimescaleDB which column to use as a logical grouping key within a compressed chunk. Setting it to `sensor_id` means each sensor's data is stored contiguously : a query filtering on a single sensor only decompresses that sensor's segment, not the entire chunk. Choosing the wrong (or no) `segmentby` column is the most common reason compression queries are slower than expected.
 
 **"Can I still use standard PostgreSQL extensions alongside TimescaleDB?"**
 > Yes. TimescaleDB is a PostgreSQL extension, not a fork. You can run PostGIS, pg_partman, pgvector, pg_stat_statements, and any other extension in the same database. This is a major operational advantage over purpose-built time-series databases.
