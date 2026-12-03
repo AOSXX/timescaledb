@@ -49,16 +49,24 @@ Sensor fleet (IoT)
         ▼
  sensor_readings          ← hypertable: auto-partitioned by time
  ┌──────────────────────────────────────────────┐
- │  chunk Jan 1–7  │  chunk Jan 8–14  │  ...    │
+ │  chunk Nov 26 – Dec 3  │  chunk Dec 3 – 10  │
  └──────────────────────────────────────────────┘
-        │                       │
-        │  incremental refresh  │
-        ▼                       ▼
- hourly_stats (continuous aggregate)  ← pre-computed, query-time fast
+        │                    │
+        │                    └── JOIN ──► sensors   ← plain PostgreSQL table
+        │                                             (id, location, type)
+        │  incremental refresh
+        ▼
+ hourly_sensor_stats (continuous aggregate)  ← pre-computed, query-time fast
         │
         ▼
  retention policy → auto-drop chunks older than N days
 ```
+
+Note the shape: the measurements live in the hypertable, while the *description*
+of each device lives in an ordinary relational table, and a plain `JOIN` puts
+them back together. Every query that filters on a location goes through that
+join — and that join is the whole argument for TimescaleDB over a dedicated
+metrics store.
 
 ---
 
@@ -69,18 +77,26 @@ Sensor fleet (IoT)
 A **hypertable** is a regular PostgreSQL table that TimescaleDB automatically splits into **chunks** based on time ranges. Queries with a `WHERE time > ...` clause skip irrelevant chunks entirely : this is **chunk pruning**, and it is the primary reason time-range queries stay fast regardless of total table size.
 
 ```sql
--- Step 1: normal table
+-- A plain PostgreSQL table describing each device. Not a hypertable:
+-- this data is small, mutable, and has nothing to do with time.
+CREATE TABLE sensors (
+    id       SERIAL PRIMARY KEY,
+    location TEXT NOT NULL,
+    type     TEXT NOT NULL        -- 'temperature', 'humidity', …
+);
+
+-- Step 1: the measurements, as a normal table
 CREATE TABLE sensor_readings (
     time      TIMESTAMPTZ      NOT NULL,
-    sensor_id INTEGER          NOT NULL,
-    location  TEXT             NOT NULL,
-    metric    TEXT             NOT NULL,
+    sensor_id INTEGER          NOT NULL REFERENCES sensors(id),
     value     DOUBLE PRECISION NOT NULL
 );
 
 -- Step 2: convert to hypertable : one call, zero schema change
 SELECT create_hypertable('sensor_readings', by_range('time'));
 ```
+
+Two things are worth noticing. The hypertable is **narrow** : a timestamp, a foreign key, and a measurement. Nothing is repeated on every row, because `location` and `type` belong to the device, not to the reading. And the foreign key still works — a hypertable is a PostgreSQL table, so it keeps referential integrity, and TimescaleDB propagates the constraint to every chunk.
 
 Each chunk is an independent PostgreSQL table: indexes, compression, and statistics are all scoped per-chunk. Older chunks can be compressed with **90–95% storage savings**.
 
@@ -93,15 +109,17 @@ Each chunk is an independent PostgreSQL table: indexes, compression, and statist
 ```sql
 -- Hourly averages : change the interval without touching the rest
 SELECT
-    time_bucket('1 hour', time) AS bucket,
-    sensor_id,
-    avg(value)  AS avg_value,
-    min(value)  AS min_value,
-    max(value)  AS max_value
-FROM sensor_readings
-WHERE time >= NOW() - INTERVAL '24 hours'
-GROUP BY bucket, sensor_id
-ORDER BY bucket DESC;
+    time_bucket('1 hour', r.time) AS bucket,
+    s.location,
+    s.type,
+    round(avg(r.value)::numeric, 2) AS avg_value,
+    round(min(r.value)::numeric, 2) AS min_value,
+    round(max(r.value)::numeric, 2) AS max_value
+FROM sensor_readings r
+JOIN sensors s ON s.id = r.sensor_id
+WHERE r.time >= NOW() - INTERVAL '24 hours'
+GROUP BY bucket, s.location, s.type
+ORDER BY bucket DESC, s.location;
 ```
 
 Swap `'1 hour'` for `'15 minutes'`, `'1 day'`, or `'1 week'` : the query is unchanged.
@@ -113,26 +131,41 @@ Swap `'1 hour'` for `'15 minutes'`, `'1 day'`, or `'1 week'` : the query is unch
 A **continuous aggregate** is a materialized view with a key difference: TimescaleDB refreshes it **incrementally**. Only the time buckets touched by new inserts are recomputed. A dashboard scanning months of data never re-aggregates the entire history.
 
 ```sql
-CREATE MATERIALIZED VIEW hourly_stats
+CREATE MATERIALIZED VIEW hourly_sensor_stats
 WITH (timescaledb.continuous) AS
 SELECT
-    time_bucket('1 hour', time) AS bucket,
-    sensor_id,
-    location,
-    metric,
-    avg(value)   AS avg_value,
-    min(value)   AS min_value,
-    max(value)   AS max_value,
-    count(*)     AS sample_count
-FROM sensor_readings
-GROUP BY bucket, sensor_id, location, metric;
+    time_bucket('1 hour', r.time) AS bucket,
+    r.sensor_id,
+    avg(value)  AS avg_value,
+    min(value)  AS min_value,
+    max(value)  AS max_value,
+    count(*)    AS reading_count
+FROM sensor_readings r
+GROUP BY bucket, r.sensor_id
+WITH NO DATA;
 
--- Automated refresh: keep last 3 days current, every 30 minutes
-SELECT add_continuous_aggregate_policy('hourly_stats',
-    start_offset => INTERVAL '3 days',
-    end_offset   => INTERVAL '1 hour',
-    schedule_interval => INTERVAL '30 minutes'
+-- WITH NO DATA creates it empty and instant. Backfill explicitly:
+CALL refresh_continuous_aggregate(
+    'hourly_sensor_stats', now() - INTERVAL '7 days', now()
 );
+
+-- Then automate it: keep the last 2 days current, every hour
+SELECT add_continuous_aggregate_policy('hourly_sensor_stats',
+    start_offset => INTERVAL '2 days',
+    end_offset   => INTERVAL '1 hour',
+    schedule_interval => INTERVAL '1 hour'
+);
+```
+
+The aggregate groups by `sensor_id` only — a continuous aggregate can read the hypertable but **not join to another table**, so `location` cannot appear here. You join `sensors` at query time instead, which is cheap because the aggregate is already reduced to one row per sensor per hour:
+
+```sql
+SELECT bucket, s.location, s.type,
+       round(h.avg_value::numeric, 2) AS avg_value, h.reading_count
+FROM hourly_sensor_stats h
+JOIN sensors s ON s.id = h.sensor_id
+ORDER BY bucket DESC, s.location
+LIMIT 30;
 ```
 
 ---
@@ -194,7 +227,7 @@ docker exec -it timescaledb psql -U tsuser -d sensors
 timescaledb/
 ├── docker-compose.yml               # TimescaleDB (PostgreSQL 16) via Docker
 └── sql/
-    ├── 01_setup.sql                 # Hypertable schema + compression policy
+    ├── 01_setup.sql                 # sensors table + hypertable + 5 seed devices
     ├── 02_ingest.sql                # 7 days of synthetic IoT sensor data
     ├── 03_queries.sql               # time_bucket patterns, chunk inspection
     └── 04_continuous_aggregate.sql  # Continuous aggregate + refresh policy
@@ -204,22 +237,27 @@ timescaledb/
 
 ## Exercises
 
+> `location` and `type` live on `sensors`, not on `sensor_readings`. Every
+> exercise below that names a location needs `JOIN sensors s ON s.id = r.sensor_id`.
+> Forgetting it is the single most common mistake on this dataset.
+
 **Level 1 : Basic**
-1. How many total readings are stored in `sensor_readings`?
-2. What is the most recent reading for every sensor?
+1. How many total readings are stored in `sensor_readings`? (Expect 10 081.)
+2. What is the most recent reading for every sensor, with its location and type?
 3. Using `time_bucket`, compute 30-minute averages for `warehouse-A` temperature over the last 24 hours.
 
 **Level 2 : Intermediate**
 
-4. Identify all 1-hour windows in the last 7 days where server-room humidity exceeded 45%.
-5. Compare hourly averages between `warehouse-A` and `warehouse-B` temperatures side by side.
-6. Inspect the chunks of the hypertable : how many were created and what is the time range of each?
+4. Identify all 1-hour windows in the last 7 days where server-room humidity **peaked** above 49%, then the windows where its **average** exceeded 43%. You should get 75 and 10. Why is one list so much longer than the other? (This is the whole point of keeping `min`/`max` alongside `avg` in a bucket: an average hides the spike that actually tripped the alarm.)
+5. Compare hourly averages between `warehouse-A` and `warehouse-B` temperatures side by side, as two columns. (Hint: `avg(…) FILTER (WHERE …)`.)
+6. Inspect the chunks of the hypertable : how many were created and what is the time range of each? (Expect 2, since the default chunk interval is 7 days.)
 
 **Level 3 : Advanced**
 
-7. Create a continuous aggregate for daily statistics (min, max, avg) per sensor.
-8. Add an automatic refresh policy that refreshes the last 3 days every 30 minutes.
-9. Add a data retention policy to automatically drop raw readings older than 30 days.
+7. Create a continuous aggregate for daily statistics (min, max, avg) per sensor. Why can you not add `s.location` to it?
+8. Add an automatic refresh policy that refreshes the last 3 days every 30 minutes. (`04_continuous_aggregate.sql` already sets 2 days / 1 hour : replace it with `remove_continuous_aggregate_policy` first.)
+9. Add a data retention policy to automatically drop raw readings older than 30 days. Then check `timescaledb_information.jobs` to see it alongside the refresh policy.
+10. Enable compression on `sensor_readings` segmented by `sensor_id`, add a policy for chunks older than 7 days, then compare `before_compression_total_bytes` and `after_compression_total_bytes` in `chunk_compression_stats('sensor_readings')`. Nothing in `sql/` sets this up : it is yours to write.
 
 ---
 

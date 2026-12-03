@@ -20,7 +20,7 @@ ORDER BY s.location, s.type;
 -- ─── 2. TIME_BUCKET — Downsample to hourly averages ──────────────────────────
 -- time_bucket() is the TimescaleDB equivalent of date_trunc but more flexible
 SELECT
-    time_bucket('1 hour', time) AS bucket,
+    time_bucket('5 seconds', time) AS bucket,
     s.location,
     s.type,
     round(avg(value)::numeric, 2) AS avg_value,
